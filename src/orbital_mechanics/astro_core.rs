@@ -6,6 +6,8 @@ use std::f64::consts::PI;
 use bevy::math::{DMat3, DVec3};
 use serde::{Deserialize, Serialize};
 
+pub use crate::orbital_mechanics::lambert::{solve_lambert, LambertResult, TransferDirection};
+
 /// Gravitational constant (m^3 kg^-1 s^-2)
 pub const G: f64 = 6.67430e-11;
 /// Astronomical unit in meters.
@@ -54,17 +56,6 @@ pub fn state_at(orbit: &KeplerianOrbit, t: f64) -> (DVec3, DVec3) {
     let r_eci = rot * r_pqw;
     let v_eci = rot * v_pqw;
     (r_eci, v_eci)
-}
-
-/// Basic lambert solver placeholder: currently unimplemented.
-/// Returns prograde, short-path, zero-rev solution when implemented.
-pub fn solve_lambert(
-    _r1: DVec3,
-    _r2: DVec3,
-    _tof: f64,
-    _mu: f64,
-) -> Result<(DVec3, DVec3), String> {
-    Err("Lambert solver not implemented yet".into())
 }
 
 /// Create orbital elements from position/velocity at epoch.
@@ -255,5 +246,25 @@ mod tests {
         assert_relative_eq!(recon.a, orbit.a, max_relative = 1e-6);
         assert_relative_eq!(recon.e, orbit.e, max_relative = 1e-6);
         assert_relative_eq!(recon.i, orbit.i, max_relative = 1e-6);
+    }
+
+    #[test]
+    fn lambert_matches_coplanar_hohmann_speeds() {
+        // Circular arc 60 degrees; time set to circular travel time on 1 AU orbit.
+        let mu = 1.0;
+        let r1 = DVec3::new(1.0, 0.0, 0.0);
+        let theta = PI / 3.0;
+        let r2 = DVec3::new(theta.cos(), theta.sin(), 0.0);
+        let n = (mu / 1.0_f64.powi(3)).sqrt(); // =1
+        let tof = theta / n; // time to move 60deg on circular path
+
+        let sol = solve_lambert(r1, r2, tof, mu, TransferDirection::ShortWay).expect("lambert");
+        let v1_mag = sol.v1.length();
+        let v2_mag = sol.v2.length();
+        let v_circ = 1.0;
+
+        assert!(v1_mag.is_finite() && v2_mag.is_finite());
+        assert_relative_eq!(v1_mag, v_circ, max_relative = 0.1);
+        assert_relative_eq!(v2_mag, v_circ, max_relative = 0.1);
     }
 }

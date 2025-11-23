@@ -2,6 +2,7 @@
 //! The layout mirrors sections in `orbital-spec.md`.
 
 pub mod astro_core;
+pub mod lambert;
 pub mod route_precompute;
 pub mod route_ui;
 pub mod solar_system;
