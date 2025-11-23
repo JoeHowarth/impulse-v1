@@ -65,33 +65,53 @@ pub fn sample_departures(t0: f64, t_syn: f64, samples: usize) -> Vec<f64> {
 
 /// Placeholder pipeline entry; will run Lambert scans per route.
 pub fn build_route_table(
-    _route_id: RouteId,
-    _config: PrecomputeConfig,
+    route_id: RouteId,
+    sys: &SolarSystem,
+    from_body: &str,
+    to_body: &str,
+    config: PrecomputeConfig,
 ) -> Result<RouteTable, String> {
-    Err("route precompute not implemented".into())
+    build_route_table_between(route_id, sys, from_body, to_body, config)
 }
 
 /// Convenience: build a small Earth→Mars table using current assets.
 pub fn build_demo_earth_mars(sys: &SolarSystem) -> Result<RouteTable, String> {
+    build_route_table_between(
+        "earth_mars".into(),
+        sys,
+        "Earth",
+        "Mars",
+        PrecomputeConfig::default(),
+    )
+}
+
+/// Generic builder for two heliocentric bodies, 0-rev, short/long branches.
+fn build_route_table_between(
+    route_id: RouteId,
+    sys: &SolarSystem,
+    from_body: &str,
+    to_body: &str,
+    config: PrecomputeConfig,
+) -> Result<RouteTable, String> {
     let mu_sun = sys
         .get(&"Sun".to_string())
         .map(|b| b.mu)
         .ok_or("Sun not in system")?;
 
-    let earth = sys.get(&"Earth".to_string()).ok_or("Earth missing")?;
-    let mars = sys.get(&"Mars".to_string()).ok_or("Mars missing")?;
-    let a_earth = earth.orbit.as_ref().ok_or("Earth orbit missing")?.a;
-    let a_mars = mars.orbit.as_ref().ok_or("Mars orbit missing")?.a;
-    let n_earth = (mu_sun / a_earth.powi(3)).sqrt();
-    let n_mars = (mu_sun / a_mars.powi(3)).sqrt();
-    let t_syn = synodic_period(n_earth, n_mars);
+    let from = sys.get(&from_body.to_string()).ok_or("from body missing")?;
+    let to = sys.get(&to_body.to_string()).ok_or("to body missing")?;
+    let a_from = from.orbit.as_ref().ok_or("from orbit missing")?.a;
+    let a_to = to.orbit.as_ref().ok_or("to orbit missing")?.a;
+    let n_from = (mu_sun / a_from.powi(3)).sqrt();
+    let n_to = (mu_sun / a_to.powi(3)).sqrt();
+    let t_syn = synodic_period(n_from, n_to);
 
     // Hohmann estimate
-    let a_transfer = 0.5 * (a_earth + a_mars);
+    let a_transfer = 0.5 * (a_from + a_to);
     let tof_hohmann = PI * (a_transfer.powi(3) / mu_sun).sqrt();
 
-    let dep_samples = 12usize;
-    let tof_samples = 8usize;
+    let dep_samples = config.departure_samples.max(2);
+    let tof_samples = config.tof_samples.max(2);
     let departures = sample_departures(0.0, t_syn, dep_samples);
     let tof_grid: Vec<f64> = (0..tof_samples)
         .map(|i| {
@@ -173,7 +193,7 @@ pub fn build_demo_earth_mars(sys: &SolarSystem) -> Result<RouteTable, String> {
     }
 
     Ok(RouteTable {
-        route_id: "earth_mars".into(),
+        route_id,
         synodic_period: t_syn,
         minimal,
         normal,
@@ -257,6 +277,29 @@ mod tests {
             "avg dv too high: {} m/s",
             avg_dv
         );
+    }
+
+    #[test]
+    fn generic_builder_close_to_demo_scale() {
+        let data = fs::read_to_string("assets/bodies.json").expect("assets present");
+        let bodies: Vec<Body> = serde_json::from_str(&data).unwrap();
+        let sys = SolarSystem::new(bodies).unwrap();
+
+        let table = build_route_table(
+            "earth_mars_generic".into(),
+            &sys,
+            "Earth",
+            "Mars",
+            PrecomputeConfig {
+                departure_samples: 8,
+                tof_samples: 6,
+            },
+        )
+        .expect("build table");
+
+        let avg_dv = table.minimal.dv_total.iter().copied().sum::<f64>()
+            / table.minimal.dv_total.len() as f64;
+        assert!(avg_dv.is_finite() && avg_dv < 150_000.0);
     }
 
     #[test]
