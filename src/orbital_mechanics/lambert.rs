@@ -191,7 +191,7 @@ fn solve_for_z(
         let mut z_low = -span;
         let mut z_high = span;
         let mut f_low = f_of_z(z_low, a_param, r1, r2, mu_sqrt, tof)?;
-        let mut f_high = f_of_z(z_high, a_param, r1, r2, mu_sqrt, tof)?;
+        let f_high = f_of_z(z_high, a_param, r1, r2, mu_sqrt, tof)?;
         if f_low * f_high <= 0.0 {
             for _ in 0..120 {
                 iters += 1;
@@ -202,7 +202,6 @@ fn solve_for_z(
                 }
                 if f_low * f_mid < 0.0 {
                     z_high = z_mid;
-                    f_high = f_mid;
                 } else {
                     z_low = z_mid;
                     f_low = f_mid;
@@ -273,6 +272,7 @@ mod tests {
         // Speeds should stay close to circular for very small arc.
         assert_relative_eq!(v1_mag, 1.0, max_relative = 0.05);
         assert_relative_eq!(v2_mag, 1.0, max_relative = 0.05);
+        assert!(sol.residual < 1e-6);
     }
 
     #[test]
@@ -297,6 +297,42 @@ mod tests {
         assert!(v1_mag.is_finite() && v2_mag.is_finite());
         assert!(v1_mag > v_c1 * 0.5 && v1_mag < v_c1 * 2.0);
         assert!(v2_mag > v_c2 * 0.5 && v2_mag < v_c2 * 2.0);
+        assert!(sol.residual < 1e-6);
+    }
+
+    #[test]
+    fn lambert_inclined_transfer() {
+        let mu = 1.0;
+        let r1 = DVec3::new(1.0, 0.0, 0.0);
+        let theta = PI / 3.0;
+        let r2 = DVec3::new(theta.cos(), 0.0, theta.sin()); // 60 deg away, out-of-plane
+        let tof = theta; // same as circular time for 60 deg
+        let sol = solve_lambert(r1, r2, tof, mu, TransferDirection::ShortWay).expect("lambert");
+        assert!(sol.v1.length().is_finite() && sol.v2.length().is_finite());
+        assert!(sol.residual < 1e-6);
+        assert!(sol.iterations < 150);
+    }
+
+    #[test]
+    fn lambert_near_pi_angle_converges() {
+        let mu = 1.0;
+        let r1 = DVec3::new(1.0, 0.0, 0.0);
+        let theta = 179_f64.to_radians();
+        let r2 = DVec3::new(theta.cos(), theta.sin(), 0.0);
+        let a_t: f64 = 0.5 * (1.0 + 1.0);
+        let tof = PI * (a_t.powi(3) / mu).sqrt() * (theta / PI); // scale Hohmann time slightly
+        let sol = solve_lambert(r1, r2, tof, mu, TransferDirection::ShortWay).expect("lambert");
+        assert!(sol.residual < 1e-6);
+    }
+
+    #[test]
+    fn lambert_too_short_time_errors() {
+        let mu = 1.0;
+        let r1 = DVec3::new(1.0, 0.0, 0.0);
+        let r2 = DVec3::new(0.5, 0.0, 0.0);
+        // Unrealistically short TOF for an elliptic 0-rev transfer
+        let res = solve_lambert(r1, r2, 0.0001, mu, TransferDirection::ShortWay);
+        assert!(res.is_err());
     }
 
     #[test]
@@ -343,5 +379,6 @@ mod tests {
         assert_relative_eq!(v1_mag, v_trans1, max_relative = 0.05);
         assert_relative_eq!(v2_mag, v_trans2, max_relative = 0.05);
         assert!(v1_mag > v_circ1 && v2_mag < v_circ2);
+        assert!(sol.residual < 1e-6);
     }
 }
