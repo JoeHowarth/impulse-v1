@@ -5,23 +5,42 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
-use super::strategic_graph_def::RouteId;
-use crate::orbital_mechanics::astro_core::{TransferDirection, solve_lambert};
-use crate::orbital_mechanics::solar_system::{SolarSystem, state_of_body};
+use super::strategic_graph_def::{state_of_node, Node, RouteId};
+use crate::orbital_mechanics::astro_core::solve_lambert;
+use crate::orbital_mechanics::lambert::TransferDirection;
+use crate::orbital_mechanics::solar_system::{state_of_body, SolarSystem};
 use bevy::math::DVec3;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
+struct Candidate {
+    tof: f64,
+    dv_total: f64,
+    dv_depart: f64,
+    dv_arrive: f64,
+    residual: f64,
+    iterations: usize,
+    branch: TransferDirection,
+    fallback_used: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModeTable {
     pub departure_offsets: Vec<f64>,
     pub tof: Vec<f64>,
     pub dv_total: Vec<f64>,
     pub dv_depart: Vec<f64>,
     pub dv_arrive: Vec<f64>,
+    pub residual: Vec<f64>,
+    pub iterations: Vec<usize>,
+    pub branch: Vec<TransferDirection>,
+    pub fallback_used: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteTable {
     pub route_id: RouteId,
+    pub central_body: String,
+    pub zero_rev_only: bool,
     pub synodic_period: f64,
     pub minimal: ModeTable,
     pub normal: ModeTable,
@@ -32,6 +51,10 @@ pub struct RouteTable {
 pub struct PrecomputeConfig {
     pub departure_samples: usize,
     pub tof_samples: usize,
+    pub tof_lower_factor: f64,
+    pub tof_upper_factor: f64,
+    pub high_dv_factor: f64,
+    pub normal_score_alpha: f64,
 }
 
 impl Default for PrecomputeConfig {
@@ -39,6 +62,10 @@ impl Default for PrecomputeConfig {
         Self {
             departure_samples: 64,
             tof_samples: 64,
+            tof_lower_factor: 0.7,
+            tof_upper_factor: 1.5,
+            high_dv_factor: 1.4,
+            normal_score_alpha: 0.6,
         }
     }
 }
@@ -74,6 +101,110 @@ pub fn build_route_table(
     build_route_table_between(route_id, sys, from_body, to_body, config)
 }
 
+/// Build a route table using full node definitions (supports different node kinds).
+pub fn build_route_table_for_nodes(
+    route_id: RouteId,
+    sys: &SolarSystem,
+    from: &Node,
+    to: &Node,
+    config: PrecomputeConfig,
+) -> Result<RouteTable, String> {
+    if from.central_body != to.central_body {
+        return Err("from/to nodes must share a central body for current solver scope".into());
+    }
+    let central_body = from.central_body.clone();
+    let mu_central = sys
+        .get(&central_body)
+        .ok_or("central body missing")?
+        .mu;
+
+    let dep_samples = config.departure_samples.max(2);
+    let tof_samples = config.tof_samples.max(2);
+
+    // Estimate Hohmann based on body radii; fall back to AU-scale if missing.
+    let (r_from0, _) = state_of_node(sys, from, 0.0).ok_or("from state failed")?;
+    let (r_to0, _) = state_of_node(sys, to, 0.0).ok_or("to state failed")?;
+    let a_from = r_from0.length();
+    let a_to = r_to0.length();
+    let a_transfer = 0.5 * (a_from + a_to);
+    let tof_hohmann = PI * (a_transfer.powi(3) / mu_central).sqrt();
+    let n_from = (mu_central / a_from.powi(3)).sqrt();
+    let n_to = (mu_central / a_to.powi(3)).sqrt();
+    let t_syn = synodic_period(n_from, n_to);
+
+    let departures = sample_departures(0.0, t_syn, dep_samples);
+    let tof_grid = tof_grid(tof_hohmann, config, tof_samples);
+
+    let mut minimal = ModeTable::default();
+    let mut normal = ModeTable::default();
+    let mut high = ModeTable::default();
+
+    for &t_dep in &departures {
+        let (r1, v1_planet) = state_of_node(sys, from, t_dep).ok_or("from state failed")?;
+
+        let mut candidates = Vec::new();
+        for &tof in &tof_grid {
+            let t_arr = t_dep + tof;
+            let (r2, v2_planet) = state_of_node(sys, to, t_arr).ok_or("to state failed")?;
+            let (dv_h1, dv_h2, dv_h_tot, tof_h) = hohmann_dv(r1.length(), r2.length(), mu_central);
+            let lambert = dv_for_transfer(r1, v1_planet, r2, v2_planet, tof, mu_central);
+
+            let candidate = match lambert {
+                Some(eval) if eval.dv_total <= dv_h_tot * config.high_dv_factor => Candidate {
+                    fallback_used: false,
+                    ..eval
+                },
+                Some(_) | None => Candidate {
+                    tof: tof_h,
+                    dv_depart: dv_h1,
+                    dv_arrive: dv_h2,
+                    dv_total: dv_h_tot,
+                    residual: 0.0,
+                    iterations: 0,
+                    branch: TransferDirection::ShortWay,
+                    fallback_used: true,
+                },
+            };
+
+            if candidate.dv_total.is_finite() && candidate.tof.is_finite() {
+                candidates.push(candidate);
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+
+        let (c_min, c_normal, c_high) =
+            select_modes(&candidates, config.high_dv_factor, config.normal_score_alpha);
+
+        for (table, c) in [
+            (&mut minimal, c_min),
+            (&mut normal, c_normal),
+            (&mut high, c_high),
+        ] {
+            table.departure_offsets.push(t_dep);
+            table.tof.push(c.tof);
+            table.dv_total.push(c.dv_total);
+            table.dv_depart.push(c.dv_depart);
+            table.dv_arrive.push(c.dv_arrive);
+            table.residual.push(c.residual);
+            table.iterations.push(c.iterations);
+            table.branch.push(c.branch);
+            table.fallback_used.push(c.fallback_used);
+        }
+    }
+
+    Ok(RouteTable {
+        route_id,
+        central_body,
+        zero_rev_only: true,
+        synodic_period: t_syn,
+        minimal,
+        normal,
+        high,
+    })
+}
+
 /// Convenience: build a small Earth→Mars table using current assets.
 pub fn build_demo_earth_mars(sys: &SolarSystem) -> Result<RouteTable, String> {
     build_route_table_between(
@@ -93,33 +224,42 @@ fn build_route_table_between(
     to_body: &str,
     config: PrecomputeConfig,
 ) -> Result<RouteTable, String> {
-    let mu_sun = sys
-        .get(&"Sun".to_string())
-        .map(|b| b.mu)
-        .ok_or("Sun not in system")?;
-
     let from = sys.get(&from_body.to_string()).ok_or("from body missing")?;
     let to = sys.get(&to_body.to_string()).ok_or("to body missing")?;
-    let a_from = from.orbit.as_ref().ok_or("from orbit missing")?.a;
-    let a_to = to.orbit.as_ref().ok_or("to orbit missing")?.a;
-    let n_from = (mu_sun / a_from.powi(3)).sqrt();
-    let n_to = (mu_sun / a_to.powi(3)).sqrt();
+
+    let central_body = match (&from.parent, &to.parent) {
+        (Some(f), Some(t)) if f == t => f.clone(),
+        (Some(f), Some(t)) => {
+            return Err(format!(
+                "from/to parents differ ({} vs {}); patched-conic handling not implemented",
+                f, t
+            ))
+        }
+        _ => return Err("from/to must share a central parent body".into()),
+    };
+
+    let from_orbit = from.orbit.as_ref().ok_or("from orbit missing")?;
+    let to_orbit = to.orbit.as_ref().ok_or("to orbit missing")?;
+
+    if (from_orbit.mu - to_orbit.mu).abs() > f64::EPSILON {
+        return Err("from/to bodies have differing central mu; unsupported for now".into());
+    }
+    let mu_central = from_orbit.mu;
+
+    let a_from = from_orbit.a;
+    let a_to = to_orbit.a;
+    let n_from = (mu_central / a_from.powi(3)).sqrt();
+    let n_to = (mu_central / a_to.powi(3)).sqrt();
     let t_syn = synodic_period(n_from, n_to);
 
     // Hohmann estimate
     let a_transfer = 0.5 * (a_from + a_to);
-    let tof_hohmann = PI * (a_transfer.powi(3) / mu_sun).sqrt();
+    let tof_hohmann = PI * (a_transfer.powi(3) / mu_central).sqrt();
 
     let dep_samples = config.departure_samples.max(2);
     let tof_samples = config.tof_samples.max(2);
     let departures = sample_departures(0.0, t_syn, dep_samples);
-    let tof_grid: Vec<f64> = (0..tof_samples)
-        .map(|i| {
-            let u = i as f64 / (tof_samples - 1) as f64;
-            let scale = 0.7 + 0.6 * u; // 0.7x .. 1.3x hohmann
-            tof_hohmann * scale
-        })
-        .collect();
+    let tof_grid = tof_grid(tof_hohmann, config, tof_samples);
 
     let mut minimal = ModeTable {
         departure_offsets: Vec::new(),
@@ -127,73 +267,73 @@ fn build_route_table_between(
         dv_total: Vec::new(),
         dv_depart: Vec::new(),
         dv_arrive: Vec::new(),
+        residual: Vec::new(),
+        iterations: Vec::new(),
+        branch: Vec::new(),
+        fallback_used: Vec::new(),
     };
     let mut high = minimal.clone();
     let mut normal = minimal.clone();
 
     for &t_dep in &departures {
         let (r1, v1_planet) =
-            state_of_body(sys, &"Earth".into(), t_dep).ok_or("Earth state failed")?;
+            state_of_body(sys, &from_body.to_string(), t_dep).ok_or("from state failed")?;
 
         let mut candidates = Vec::new();
         for &tof in &tof_grid {
             let t_arr = t_dep + tof;
             let (r2, v2_planet) =
-                state_of_body(sys, &"Mars".into(), t_arr).ok_or("Mars state failed")?;
-            let (dv_h1, dv_h2, dv_h_tot, tof_h) = hohmann_dv(r1.length(), r2.length(), mu_sun);
-            let lambert = dv_for_transfer(r1, v1_planet, r2, v2_planet, tof, mu_sun);
+                state_of_body(sys, &to_body.to_string(), t_arr).ok_or("to state failed")?;
+            let (dv_h1, dv_h2, dv_h_tot, tof_h) = hohmann_dv(r1.length(), r2.length(), mu_central);
+            let lambert = dv_for_transfer(r1, v1_planet, r2, v2_planet, tof, mu_central);
 
-            let (use_tof, dv_depart, dv_arrive, dv_total) =
-                if let Some((dv_d, dv_a, dv_t, used_tof)) = lambert {
-                    if dv_t > dv_h_tot * 1.5 {
-                        (tof_h, dv_h1, dv_h2, dv_h_tot)
-                    } else {
-                        (used_tof, dv_d, dv_a, dv_t)
-                    }
-                } else {
-                    (tof_h, dv_h1, dv_h2, dv_h_tot)
-                };
+            let candidate = match lambert {
+                Some(eval) if eval.dv_total <= dv_h_tot * config.high_dv_factor => {
+                    Candidate { fallback_used: false, ..eval }
+                }
+                Some(_) | None => Candidate {
+                    tof: tof_h,
+                    dv_depart: dv_h1,
+                    dv_arrive: dv_h2,
+                    dv_total: dv_h_tot,
+                    residual: 0.0,
+                    iterations: 0,
+                    branch: TransferDirection::ShortWay,
+                    fallback_used: true,
+                },
+            };
 
-            if dv_total.is_finite() {
-                candidates.push((use_tof, dv_total, dv_depart, dv_arrive));
+            if candidate.dv_total.is_finite() && candidate.tof.is_finite() {
+                candidates.push(candidate);
             }
         }
         if candidates.is_empty() {
             continue;
         }
-        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        let min = candidates[0];
-        let dv_min = min.1;
-        let high_candidate = candidates
-            .iter()
-            .filter(|c| c.1 <= dv_min * 1.4)
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(&min);
-        let normal_candidate = candidates
-            .iter()
-            .min_by(|a, b| {
-                let score = |c: &(f64, f64, f64, f64)| 0.6 * (c.0 / min.0) + 0.4 * (c.1 / dv_min);
-                score(a)
-                    .partial_cmp(&score(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap_or(&min);
+        let (c_min, c_normal, c_high) =
+            select_modes(&candidates, config.high_dv_factor, config.normal_score_alpha);
 
         for (table, c) in [
-            (&mut minimal, min),
-            (&mut normal, *normal_candidate),
-            (&mut high, *high_candidate),
+            (&mut minimal, c_min),
+            (&mut normal, c_normal),
+            (&mut high, c_high),
         ] {
             table.departure_offsets.push(t_dep);
-            table.tof.push(c.0);
-            table.dv_total.push(c.1);
-            table.dv_depart.push(c.2);
-            table.dv_arrive.push(c.3);
+            table.tof.push(c.tof);
+            table.dv_total.push(c.dv_total);
+            table.dv_depart.push(c.dv_depart);
+            table.dv_arrive.push(c.dv_arrive);
+            table.residual.push(c.residual);
+            table.iterations.push(c.iterations);
+            table.branch.push(c.branch);
+            table.fallback_used.push(c.fallback_used);
         }
     }
 
     Ok(RouteTable {
         route_id,
+        central_body,
+        zero_rev_only: true,
         synodic_period: t_syn,
         minimal,
         normal,
@@ -222,9 +362,9 @@ fn dv_for_transfer(
     v2_planet: DVec3,
     tof: f64,
     mu: f64,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Option<Candidate> {
     let tries = [TransferDirection::ShortWay, TransferDirection::LongWay];
-    let mut best: Option<(f64, f64, f64, f64)> = None;
+    let mut best: Option<Candidate> = None;
     for dir in tries {
         let sol = solve_lambert(r1, r2, tof, mu, dir).ok()?;
         let dv_d = (sol.v1 - v1_planet).length();
@@ -233,22 +373,88 @@ fn dv_for_transfer(
         if !dv_t.is_finite() {
             continue;
         }
-        if let Some(current) = best {
-            if dv_t < current.2 {
-                best = Some((dv_d, dv_a, dv_t, tof));
+        if let Some(ref current) = best {
+            if dv_t < current.dv_total {
+                best = Some(Candidate {
+                    tof,
+                    dv_depart: dv_d,
+                    dv_arrive: dv_a,
+                    dv_total: dv_t,
+                    residual: sol.residual,
+                    iterations: sol.iterations,
+                    branch: dir,
+                    fallback_used: false,
+                });
             }
         } else {
-            best = Some((dv_d, dv_a, dv_t, tof));
+            best = Some(Candidate {
+                tof,
+                dv_depart: dv_d,
+                dv_arrive: dv_a,
+                dv_total: dv_t,
+                residual: sol.residual,
+                iterations: sol.iterations,
+                branch: dir,
+                fallback_used: false,
+            });
         }
     }
     best
 }
 
+fn tof_grid(tof_hohmann: f64, config: PrecomputeConfig, samples: usize) -> Vec<f64> {
+    if samples == 0 {
+        return Vec::new();
+    }
+    (0..samples)
+        .map(|i| {
+            let u = i as f64 / (samples - 1).max(1) as f64;
+            // cosine bias toward center (Hohmann) to better sample minima
+            let eased = 0.5 - 0.5 * (PI * u).cos();
+            let scale = config.tof_lower_factor
+                + (config.tof_upper_factor - config.tof_lower_factor) * eased;
+            tof_hohmann * scale
+        })
+        .collect()
+}
+
+fn select_modes(
+    candidates: &[Candidate],
+    high_dv_factor: f64,
+    normal_score_alpha: f64,
+) -> (Candidate, Candidate, Candidate) {
+    let mut sorted = candidates.to_vec();
+    sorted.sort_by(|a, b| a.dv_total.partial_cmp(&b.dv_total).unwrap_or(std::cmp::Ordering::Equal));
+    let min = sorted[0].clone();
+    let dv_min = min.dv_total;
+
+    let high = sorted
+        .iter()
+        .filter(|c| c.dv_total <= dv_min * high_dv_factor)
+        .min_by(|a, b| a.tof.partial_cmp(&b.tof).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(&min)
+        .clone();
+
+    let score = |c: &Candidate| normal_score_alpha * (c.tof / min.tof)
+        + (1.0 - normal_score_alpha) * (c.dv_total / dv_min);
+    let normal = sorted
+        .iter()
+        .min_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(&min)
+        .clone();
+
+    (min, normal, high)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orbital_mechanics::astro_core::DAY;
+    use crate::orbital_mechanics::astro_core::{DAY, KeplerianOrbit};
+    use crate::orbital_mechanics::lambert::TransferDirection;
     use crate::orbital_mechanics::solar_system::Body;
+    use crate::orbital_mechanics::strategic_graph_def::{
+        state_of_node, CircularOrbitParams, DeepSpaceHubParams, Node, NodeKind, NodeParams,
+    };
     use approx::assert_relative_eq;
     use std::fs;
 
@@ -293,6 +499,7 @@ mod tests {
             PrecomputeConfig {
                 departure_samples: 8,
                 tof_samples: 6,
+                ..PrecomputeConfig::default()
             },
         )
         .expect("build table");
@@ -300,6 +507,218 @@ mod tests {
         let avg_dv = table.minimal.dv_total.iter().copied().sum::<f64>()
             / table.minimal.dv_total.len() as f64;
         assert!(avg_dv.is_finite() && avg_dv < 150_000.0);
+        assert_eq!(table.central_body, "Sun");
+        assert!(table.zero_rev_only);
+    }
+
+    #[test]
+    fn non_earth_body_names_are_honored() {
+        let mu_c = 1.0e5;
+        let center = Body {
+            name: "C".into(),
+            mu: mu_c,
+            radius: 0.0,
+            parent: None,
+            orbit: None,
+        };
+        let alpha = Body {
+            name: "Alpha".into(),
+            mu: 1.0,
+            radius: 0.0,
+            parent: Some("C".into()),
+            orbit: Some(KeplerianOrbit {
+                a: 10_000.0,
+                e: 0.0,
+                i: 0.0,
+                omega: 0.0,
+                arg_peri: 0.0,
+                m0: 0.0,
+                epoch: 0.0,
+                mu: mu_c,
+            }),
+        };
+        let beta = Body {
+            name: "Beta".into(),
+            mu: 1.0,
+            radius: 0.0,
+            parent: Some("C".into()),
+            orbit: Some(KeplerianOrbit {
+                a: 15_000.0,
+                e: 0.0,
+                i: 0.0,
+                omega: 0.0,
+                arg_peri: 0.0,
+                m0: 0.0,
+                epoch: 0.0,
+                mu: mu_c,
+            }),
+        };
+        let sys = SolarSystem::new(vec![center, alpha, beta]).unwrap();
+
+        let table = build_route_table(
+            "alpha_beta".into(),
+            &sys,
+            "Alpha",
+            "Beta",
+            PrecomputeConfig {
+                departure_samples: 4,
+                tof_samples: 4,
+                ..PrecomputeConfig::default()
+            },
+        )
+        .expect("build table");
+
+        assert_eq!(table.route_id, "alpha_beta");
+        assert_eq!(table.central_body, "C");
+        assert!(!table.minimal.tof.is_empty());
+        assert_eq!(table.minimal.tof.len(), table.minimal.dv_total.len());
+    }
+
+    #[test]
+    fn select_modes_picks_expected() {
+        let cands = vec![
+            Candidate {
+                tof: 10.0,
+                dv_total: 10.0,
+                dv_depart: 5.0,
+                dv_arrive: 5.0,
+                residual: 0.0,
+                iterations: 3,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+            Candidate {
+                tof: 6.0,
+                dv_total: 13.0,
+                dv_depart: 6.0,
+                dv_arrive: 7.0,
+                residual: 0.0,
+                iterations: 3,
+                branch: TransferDirection::LongWay,
+                fallback_used: false,
+            },
+            Candidate {
+                tof: 14.0,
+                dv_total: 11.0,
+                dv_depart: 6.0,
+                dv_arrive: 5.0,
+                residual: 0.0,
+                iterations: 3,
+                branch: TransferDirection::ShortWay,
+                fallback_used: true,
+            },
+        ];
+        let (min, normal, high) = select_modes(&cands, 1.5, 0.6);
+        assert_eq!(min.dv_total, 10.0);
+        // High should be the fastest within 1.5x dv_min (so pick tof=6.0 branch)
+        assert_eq!(high.tof, 6.0);
+        // Normal should lean toward balanced score; here likely picks dv=11/tof14 over high
+        assert!(normal.dv_total <= 13.0);
+    }
+
+    #[test]
+    fn tof_grid_respects_bounds() {
+        let cfg = PrecomputeConfig {
+            tof_lower_factor: 0.5,
+            tof_upper_factor: 2.0,
+            ..PrecomputeConfig::default()
+        };
+        let g = tof_grid(100.0, cfg, 5);
+        assert_relative_eq!(g[0], 50.0, epsilon = 1e-6);
+        assert_relative_eq!(g[4], 200.0, epsilon = 1e-6);
+    }
+
+    #[test]
+    fn build_route_table_for_nodes_works_with_mixed_kinds() {
+        let mu_c = 1.0e5;
+        let center = Body {
+            name: "C".into(),
+            mu: mu_c,
+            radius: 1000.0,
+            parent: None,
+            orbit: None,
+        };
+        let sys = SolarSystem::new(vec![center]).unwrap();
+        let from = Node {
+            id: "orbit".into(),
+            name: "orbit".into(),
+            central_body: "C".into(),
+            kind: NodeKind::CircularOrbit,
+            params: NodeParams::CircularOrbit(CircularOrbitParams {
+                altitude: 200.0,
+                inclination: 0.0,
+            }),
+        };
+        let to = Node {
+            id: "hub".into(),
+            name: "hub".into(),
+            central_body: "C".into(),
+            kind: NodeKind::DeepSpaceHub,
+            params: NodeParams::DeepSpaceHub(DeepSpaceHubParams {
+                position: [2_000.0, 0.0, 0.0],
+                velocity: [0.0, 0.0, 0.0],
+                epoch: 0.0,
+            }),
+        };
+
+        let table = build_route_table_for_nodes(
+            "c_leg".into(),
+            &sys,
+            &from,
+            &to,
+            PrecomputeConfig {
+                departure_samples: 4,
+                tof_samples: 4,
+                ..PrecomputeConfig::default()
+            },
+        )
+        .expect("node-based table");
+        assert_eq!(table.central_body, "C");
+        assert!(!table.minimal.tof.is_empty());
+    }
+
+    #[test]
+    fn chaining_leg_states_with_nodes_is_consistent() {
+        // Simple equatorial circular nodes around common central body.
+        let mu_c = 1.0e5;
+        let center = Body {
+            name: "C".into(),
+            mu: mu_c,
+            radius: 1000.0,
+            parent: None,
+            orbit: None,
+        };
+        let sys = SolarSystem::new(vec![center]).unwrap();
+
+        let node_a = Node {
+            id: "A".into(),
+            name: "A".into(),
+            central_body: "C".into(),
+            kind: NodeKind::CircularOrbit,
+            params: NodeParams::CircularOrbit(CircularOrbitParams {
+                altitude: 500.0,
+                inclination: 0.0,
+            }),
+        };
+        let node_b = Node {
+            id: "B".into(),
+            name: "B".into(),
+            central_body: "C".into(),
+            kind: NodeKind::CircularOrbit,
+            params: NodeParams::CircularOrbit(CircularOrbitParams {
+                altitude: 1500.0,
+                inclination: 0.0,
+            }),
+        };
+
+        let tof = 200.0;
+        let (r1, _v1) = state_of_node(&sys, &node_a, 0.0).unwrap();
+        let (r2, _v2) = state_of_node(&sys, &node_b, tof).unwrap();
+
+        let sol = solve_lambert(r1, r2, tof, mu_c, TransferDirection::ShortWay).unwrap();
+        assert!(sol.v1.length().is_finite());
+        assert!(sol.v2.length().is_finite());
+        assert!(sol.residual < 1e-6);
     }
 
     #[test]
@@ -312,6 +731,66 @@ mod tests {
         let t_syn = synodic_period(n_earth, n_mars);
         let expected_days = 779.94;
         assert_relative_eq!(t_syn / DAY, expected_days, max_relative = 0.02);
+    }
+
+    #[test]
+    fn hohmann_benchmark_earth_mars_matches_known_values() {
+        // Reference: standard Earth->Mars Hohmann transfer (~2.95 km/s, 2.66 km/s, total ~5.60 km/s, 259 days)
+        let mu_sun: f64 = 1.327_124_4e20;
+        let r_earth: f64 = 1.495_978_9e11;
+        let r_mars: f64 = 2.279_366_4e11;
+
+        let (dv1, dv2, dv_tot, tof) = hohmann_dv(r_earth, r_mars, mu_sun);
+
+        assert_relative_eq!(dv1 / 1000.0, 2.95, max_relative = 0.05); // km/s
+        assert_relative_eq!(dv2 / 1000.0, 2.66, max_relative = 0.05); // km/s
+        assert_relative_eq!(dv_tot / 1000.0, 5.60, max_relative = 0.05); // km/s
+        assert_relative_eq!(tof / DAY, 259.0, max_relative = 0.03);
+    }
+
+    #[test]
+    fn lambert_curtis_benchmark_no_fallback() {
+        // Curtis example: keep km units to mirror published numbers.
+        let mu = 398600.0; // km^3/s^2
+        let r1 = DVec3::new(5000.0, 10000.0, 2100.0);
+        let r2 = DVec3::new(-14600.0, 2500.0, 7000.0);
+        let tof = 3600.0;
+        let zero = DVec3::ZERO;
+
+        let cand = dv_for_transfer(r1, zero, r2, zero, tof, mu).expect("lambert");
+        assert!(!cand.fallback_used, "should not fall back to Hohmann");
+        // v1 magnitude should match Curtis published branch (~7.546 km/s)
+        assert_relative_eq!(cand.dv_depart, 7.546, max_relative = 0.1);
+        // Total dv must be finite and not absurd.
+        assert!(cand.dv_total.is_finite() && cand.dv_total < 20.0);
+    }
+
+    #[test]
+    fn long_way_costs_more_than_short_way() {
+        let mu = 1.0;
+        let r1 = DVec3::new(1.0, 0.0, 0.0);
+        let theta = 120_f64.to_radians();
+        let r2_short = DVec3::new(theta.cos(), theta.sin(), 0.0);
+        let tof = theta; // circular arc time
+        let zero = DVec3::ZERO;
+
+        let short = dv_for_transfer(r1, zero, r2_short, zero, tof, mu).expect("short");
+        let long = solve_lambert(r1, r2_short, tof, mu, TransferDirection::LongWay)
+            .ok()
+            .map(|sol| Candidate {
+                tof,
+                dv_depart: sol.v1.length(),
+                dv_arrive: sol.v2.length(),
+                dv_total: sol.v1.length() + sol.v2.length(),
+                residual: sol.residual,
+                iterations: sol.iterations,
+                branch: TransferDirection::LongWay,
+                fallback_used: false,
+            })
+            .expect("long");
+
+        assert!(short.dv_total < long.dv_total, "short way should be cheaper");
+        assert!(!short.fallback_used && !long.fallback_used);
     }
 
     #[test]

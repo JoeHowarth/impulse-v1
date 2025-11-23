@@ -4,6 +4,8 @@ This document specifies the architecture and data flow for a **graph-based strat
 
 The goal is to provide a **simple, clear strategic graph interface** in game, while maintaining **physically grounded transfer costs and times** under the hood.
 
+> Current implementation scope (Nov 2025): 0-rev Lambert solver with short/long branches, shared central body per leg, cosine-biased TOF sampling around Hohmann, and per-sample metadata (residual, iterations, branch, fallback_used). Hohmann fallback is used when Lambert is expensive/invalid and is tagged in the LUT.
+
 ---
 
 ## High Level Overview
@@ -107,8 +109,8 @@ The goal is to provide a **simple, clear strategic graph interface** in game, wh
     Construct orbital elements from state vectors.
 
 - Lambert solver:
-  - ```fn solve_lambert(r1, r2, tof, mu) -> (v1, v2)```  
-    Restrict to prograde, short-path, zero-rev branches for simplicity.
+  - ```fn solve_lambert(r1, r2, tof, mu, direction) -> LambertResult```  
+    Robust 0-rev universal-variable solver supporting short and long way; returns velocities plus residual/iteration metadata for branch choice and diagnostics.
 
 ---
 
@@ -141,12 +143,13 @@ Internal types:
 
 - ```struct Body { name, mu, radius, parent, orbit }```  
 - ```struct SolarSystem { bodies, root_body }```
+- ```fn state_of_body(sys, id, t) -> (r, v)``` inertial.
+- ```fn state_of_node(sys, node, t) -> (r, v)``` for circular parking orbits and hubs (falls back to central body state for unsupported kinds).
 
 Function:
 
-- ```fn state_of_body(sys, id, t) -> (r, v)```  
-  - Recursively propagate through parent orbits (two-body per level).  
-  - Result is inertial position/velocity for transfers.
+- Recursively propagate through parent orbits (two-body per level).  
+- Result is inertial position/velocity for transfers.
 
 ---
 
@@ -181,7 +184,6 @@ struct RouteDef {
       to: NodeId,  
       central_body: BodyId,  
       max_tof: f64,  
-      max_revs: u32,  
       lambert_branches: LambertBranchConfig  
   }
   ```
@@ -192,7 +194,7 @@ This defines **what to compute**, not the transfers themselves.
 
 ### 4. `route_precompute` (offline tool)
 
-This is the **Lambert-scan engine**.
+This is the **Lambert-scan engine** (current scope: 0-rev, shared central body per leg; long/short branches tried).
 
 Main pipeline (per route):
 
@@ -216,17 +218,18 @@ Pick ```N``` samples (64–256):
 
 1. Compute node A state at ```t_depart``` → ```(rA, vA)```  
 2. Define TOF grid:  
-   - around the Hohmann estimate  
-   - e.g. ```tof ∈ [0.5*T_h, 2*T_h]```
+   - around the Hohmann estimate (cosine-biased density near center)  
+   - e.g. ```tof ∈ [0.7*T_h, 1.5*T_h]```
 
 3. For each ```tof```:
    - Compute B state at ```t_arrive = t_depart + tof```  
      → ```(rB, vB)```
-   - Lambert: ```(v1, v2) = solve_lambert(rA, rB, tof, mu_central)```
+   - Lambert: try short/long branches: ```LambertResult { v1, v2, residual, iterations, branch } = solve_lambert(rA, rB, tof, mu_central, branch)```
    - ```dV_depart = |v1 - vA|```  
    - ```dV_arrive = |vB - v2|```  
    - ```dV_total = dV_depart + dV_arrive```  
-   - Store candidate
+   - If Lambert fails or is > high_dv_factor * Hohmann, fall back to Hohmann (flag `fallback_used = true`)
+   - Store candidate + metadata
 
 #### 4.4 Extract modes (Minimal, Normal, High)
 
@@ -257,7 +260,11 @@ For each route:
         tof: Vec<f64>,  
         dV_total: Vec<f64>,  
         dV_depart: Vec<f64>,  
-        dV_arrive: Vec<f64>  
+        dV_arrive: Vec<f64>,  
+        residual: Vec<f64>,  
+        iterations: Vec<usize>,  
+        branch: Vec<LambertBranch>,  
+        fallback_used: Vec<bool>  
     }
     ```
 
@@ -265,6 +272,7 @@ For each route:
     ```
     struct RouteTable {  
       route_id: RouteId,  
+      central_body: BodyId,  
       synodic_period: f64,  
       minimal: ModeTable,  
       normal: ModeTable,  
@@ -290,7 +298,7 @@ Core types:
 
 - ```enum RouteMode { Minimal, Normal, High }```
 
-- ```struct RouteSample { tof, dV_total, dV_depart, dV_arrive, window_efficiency }```
+- ```struct RouteSample { tof, dV_total, dV_depart, dV_arrive, window_efficiency, residual, iterations, branch, fallback_used }```
 
 **Query function:**
 
