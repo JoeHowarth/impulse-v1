@@ -1,0 +1,14 @@
+# Build artifacts
+/target
+
+# IDEs and tooling
+.DS_Store
+.idea
+.vscode
+
+# Rust/Cargo extras
+**/*.rs.bk
+
+# WASM build outputs (if using bevy_winit + wasm)
+/dist
+/pkg
