@@ -38,6 +38,8 @@ pub struct RouteLeg {
 #[derive(Debug, Clone, Default)]
 pub struct MultiRoute {
     pub legs: Vec<RouteLeg>,
+    pub zero_rev_only: bool,
+    pub allow_long_way: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +55,8 @@ pub struct ComposedRoute {
     pub legs: Vec<LegSample>,
     pub had_fallback: bool,
     pub max_residual: f64,
+    pub is_healthy: bool,
+    pub unhealthy_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -164,12 +168,75 @@ pub fn validate_multi_route(route: &MultiRoute) -> Result<(), String> {
                 a.from, a.to, b.from, b.to
             ));
         }
+        if a.table.central_body != b.table.central_body {
+            return Err(format!(
+                "leg {} and {} central bodies differ ({} vs {})",
+                a.table.route_id, b.table.route_id, a.table.central_body, b.table.central_body
+            ));
+        }
     }
     Ok(())
 }
 
+pub fn multi_route_from_legs(legs: Vec<RouteLeg>) -> MultiRoute {
+    let zero_rev_only = legs.iter().all(|l| l.table.zero_rev_only);
+    let allow_long_way = legs.iter().any(|l| l.table.allow_long_way);
+    MultiRoute {
+        legs,
+        zero_rev_only,
+        allow_long_way,
+    }
+}
+
+pub fn best_sample_under_budget(
+    table: &RouteTable,
+    mode: RouteMode,
+    budget: f64,
+) -> Option<RouteSample> {
+    let mtable = match mode {
+        RouteMode::Minimal => &table.minimal,
+        RouteMode::Normal => &table.normal,
+        RouteMode::High => &table.high,
+    };
+    let mut best: Option<(usize, RouteSample)> = None;
+    for (i, &dv) in mtable.dv_total.iter().enumerate() {
+        if dv > budget {
+            continue;
+        }
+        let sample = RouteSample {
+            tof: mtable.tof[i],
+            dv_total: dv,
+            dv_depart: mtable.dv_depart[i],
+            dv_arrive: mtable.dv_arrive[i],
+            window_efficiency: mtable.dv_total.iter().cloned().fold(f64::INFINITY, f64::min) / dv,
+            residual: mtable.residual[i],
+            iterations: mtable.iterations[i] as f64,
+            branch: mtable.branch[i],
+            fallback_used: mtable.fallback_used[i],
+        };
+        let better = match &best {
+            None => true,
+            Some((_, b)) => dv < b.dv_total || (dv == b.dv_total && sample.tof < b.tof),
+        };
+        if better {
+            best = Some((i, sample));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
 /// Compose multiple legs, accumulating TOF/dV; returns samples per leg and summary flags.
 pub fn compose_legs(route: &MultiRoute, mode: RouteMode, t0: f64) -> Option<ComposedRoute> {
+    compose_legs_with_limits(route, mode, t0, 1e-5, true)
+}
+
+pub fn compose_legs_with_limits(
+    route: &MultiRoute,
+    mode: RouteMode,
+    t0: f64,
+    residual_limit: f64,
+    allow_fallback: bool,
+) -> Option<ComposedRoute> {
     validate_multi_route(route).ok()?;
     let mut t_cur = t0;
     let mut legs_out = Vec::new();
@@ -177,6 +244,7 @@ pub fn compose_legs(route: &MultiRoute, mode: RouteMode, t0: f64) -> Option<Comp
     let mut total_tof = 0.0;
     let mut max_residual: f64 = 0.0;
     let mut had_fallback = false;
+    let mut unhealthy_reason: Option<String> = None;
 
     for (idx, leg) in route.legs.iter().enumerate() {
         let sample = sample_table(&leg.table, mode, 0.0, t_cur)?;
@@ -185,6 +253,13 @@ pub fn compose_legs(route: &MultiRoute, mode: RouteMode, t0: f64) -> Option<Comp
         t_cur += sample.tof;
         max_residual = max_residual.max(sample.residual);
         had_fallback |= sample.fallback_used;
+        if unhealthy_reason.is_none() {
+            if sample.residual > residual_limit {
+                unhealthy_reason = Some(format!("residual {} exceeds limit {}", sample.residual, residual_limit));
+            } else if sample.fallback_used && !allow_fallback {
+                unhealthy_reason = Some("fallback solution used".into());
+            }
+        }
         legs_out.push(LegSample {
             leg_index: idx,
             sample,
@@ -197,6 +272,8 @@ pub fn compose_legs(route: &MultiRoute, mode: RouteMode, t0: f64) -> Option<Comp
         legs: legs_out,
         had_fallback,
         max_residual,
+        is_healthy: unhealthy_reason.is_none(),
+        unhealthy_reason,
     })
 }
 
@@ -211,6 +288,7 @@ mod tests {
             route_id: "r".into(),
             central_body: "C".into(),
             zero_rev_only: true,
+            allow_long_way: true,
             synodic_period: 10.0,
             minimal: super::super::route_precompute::ModeTable {
                 departure_offsets: vec![0.0, 10.0],
@@ -272,6 +350,7 @@ mod tests {
                 route_id: "leg1".into(),
                 central_body: "C".into(),
                 zero_rev_only: true,
+                allow_long_way: true,
                 synodic_period: 100.0,
                 minimal: simple_mode_table(10.0, 1.0, false),
                 normal: Default::default(),
@@ -285,6 +364,7 @@ mod tests {
                 route_id: "leg2".into(),
                 central_body: "C".into(),
                 zero_rev_only: true,
+                allow_long_way: true,
                 synodic_period: 100.0,
                 minimal: simple_mode_table(20.0, 2.0, true),
                 normal: Default::default(),
@@ -293,12 +373,16 @@ mod tests {
         };
         let multi = MultiRoute {
             legs: vec![leg1, leg2],
+            zero_rev_only: true,
+            allow_long_way: true,
         };
-        let composed = compose_legs(&multi, RouteMode::Minimal, 0.0).expect("compose");
+        let composed = compose_legs_with_limits(&multi, RouteMode::Minimal, 0.0, 1e-5, true)
+            .expect("compose");
         assert!((composed.total_tof - 30.0).abs() < 1e-6);
         assert!((composed.total_dv - 3.0).abs() < 1e-6);
         assert!(composed.had_fallback);
         assert_eq!(composed.legs.len(), 2);
+        assert!(composed.is_healthy);
     }
 
     #[test]
@@ -310,6 +394,7 @@ mod tests {
                 route_id: "leg1".into(),
                 central_body: "C".into(),
                 zero_rev_only: true,
+                allow_long_way: true,
                 synodic_period: 10.0,
                 minimal: simple_mode_table(1.0, 1.0, false),
                 normal: Default::default(),
@@ -323,6 +408,7 @@ mod tests {
                 route_id: "leg2".into(),
                 central_body: "C".into(),
                 zero_rev_only: true,
+                allow_long_way: true,
                 synodic_period: 10.0,
                 minimal: simple_mode_table(1.0, 1.0, false),
                 normal: Default::default(),
@@ -331,7 +417,40 @@ mod tests {
         };
         let multi = MultiRoute {
             legs: vec![leg1, leg2],
+            zero_rev_only: true,
+            allow_long_way: true,
         };
         assert!(validate_multi_route(&multi).is_err());
+    }
+
+    #[test]
+    fn best_sample_under_budget_picks_lowest_dv() {
+        let table = RouteTable {
+            route_id: "r".into(),
+            central_body: "C".into(),
+            zero_rev_only: true,
+            allow_long_way: true,
+            synodic_period: 10.0,
+            minimal: super::super::route_precompute::ModeTable {
+                departure_offsets: vec![0.0, 5.0, 10.0],
+                tof: vec![10.0, 9.0, 8.0],
+                dv_total: vec![5.0, 4.0, 6.0],
+                dv_depart: vec![2.0, 1.5, 3.0],
+                dv_arrive: vec![3.0, 2.5, 3.0],
+                residual: vec![0.0, 0.0, 0.0],
+                iterations: vec![1, 1, 1],
+                branch: vec![
+                    TransferDirection::ShortWay,
+                    TransferDirection::ShortWay,
+                    TransferDirection::ShortWay,
+                ],
+                fallback_used: vec![false, false, false],
+            },
+            normal: Default::default(),
+            high: Default::default(),
+        };
+        let s = best_sample_under_budget(&table, RouteMode::Minimal, 4.5).expect("sample");
+        assert!((s.dv_total - 4.0).abs() < 1e-6);
+        assert!((s.tof - 9.0).abs() < 1e-6);
     }
 }

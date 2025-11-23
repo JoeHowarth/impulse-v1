@@ -6,10 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
 use super::strategic_graph_def::{state_of_node, Node, RouteId};
+use crate::orbital_mechanics::strategic_graph_def::{NodeId, RouteDef};
 use crate::orbital_mechanics::astro_core::solve_lambert;
 use crate::orbital_mechanics::lambert::TransferDirection;
 use crate::orbital_mechanics::solar_system::{state_of_body, SolarSystem};
 use bevy::math::DVec3;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -41,6 +43,7 @@ pub struct RouteTable {
     pub route_id: RouteId,
     pub central_body: String,
     pub zero_rev_only: bool,
+    pub allow_long_way: bool,
     pub synodic_period: f64,
     pub minimal: ModeTable,
     pub normal: ModeTable,
@@ -55,6 +58,7 @@ pub struct PrecomputeConfig {
     pub tof_upper_factor: f64,
     pub high_dv_factor: f64,
     pub normal_score_alpha: f64,
+    pub allow_long_way: bool,
 }
 
 impl Default for PrecomputeConfig {
@@ -66,6 +70,7 @@ impl Default for PrecomputeConfig {
             tof_upper_factor: 1.5,
             high_dv_factor: 1.4,
             normal_score_alpha: 0.6,
+            allow_long_way: true,
         }
     }
 }
@@ -147,7 +152,15 @@ pub fn build_route_table_for_nodes(
             let t_arr = t_dep + tof;
             let (r2, v2_planet) = state_of_node(sys, to, t_arr).ok_or("to state failed")?;
             let (dv_h1, dv_h2, dv_h_tot, tof_h) = hohmann_dv(r1.length(), r2.length(), mu_central);
-            let lambert = dv_for_transfer(r1, v1_planet, r2, v2_planet, tof, mu_central);
+            let lambert = dv_for_transfer(
+                r1,
+                v1_planet,
+                r2,
+                v2_planet,
+                tof,
+                mu_central,
+                config.allow_long_way,
+            );
 
             let candidate = match lambert {
                 Some(eval) if eval.dv_total <= dv_h_tot * config.high_dv_factor => Candidate {
@@ -198,10 +211,39 @@ pub fn build_route_table_for_nodes(
         route_id,
         central_body,
         zero_rev_only: true,
+        allow_long_way: config.allow_long_way,
         synodic_period: t_syn,
         minimal,
         normal,
         high,
+    })
+}
+
+/// Build a RouteLeg from a RouteDef and node map.
+pub fn build_route_leg_from_def(
+    def: &RouteDef,
+    nodes: &HashMap<NodeId, Node>,
+    sys: &SolarSystem,
+    config: PrecomputeConfig,
+) -> Result<crate::orbital_mechanics::strategic_routes::RouteLeg, String> {
+    let from = nodes
+        .get(&def.from)
+        .ok_or_else(|| format!("from node {} missing", def.from))?;
+    let to = nodes
+        .get(&def.to)
+        .ok_or_else(|| format!("to node {} missing", def.to))?;
+
+    if from.central_body != def.central_body || to.central_body != def.central_body {
+        return Err("route central_body must match both nodes".into());
+    }
+    let mut cfg = config;
+    cfg.allow_long_way = def.lambert_branches.allow_long_way;
+
+    let table = build_route_table_for_nodes(def.id.clone(), sys, from, to, cfg)?;
+    Ok(crate::orbital_mechanics::strategic_routes::RouteLeg {
+        from: def.from.clone(),
+        to: def.to.clone(),
+        table,
     })
 }
 
@@ -285,7 +327,15 @@ fn build_route_table_between(
             let (r2, v2_planet) =
                 state_of_body(sys, &to_body.to_string(), t_arr).ok_or("to state failed")?;
             let (dv_h1, dv_h2, dv_h_tot, tof_h) = hohmann_dv(r1.length(), r2.length(), mu_central);
-            let lambert = dv_for_transfer(r1, v1_planet, r2, v2_planet, tof, mu_central);
+            let lambert = dv_for_transfer(
+                r1,
+                v1_planet,
+                r2,
+                v2_planet,
+                tof,
+                mu_central,
+                config.allow_long_way,
+            );
 
             let candidate = match lambert {
                 Some(eval) if eval.dv_total <= dv_h_tot * config.high_dv_factor => {
@@ -334,6 +384,7 @@ fn build_route_table_between(
         route_id,
         central_body,
         zero_rev_only: true,
+        allow_long_way: config.allow_long_way,
         synodic_period: t_syn,
         minimal,
         normal,
@@ -362,8 +413,13 @@ fn dv_for_transfer(
     v2_planet: DVec3,
     tof: f64,
     mu: f64,
+    allow_long_way: bool,
 ) -> Option<Candidate> {
-    let tries = [TransferDirection::ShortWay, TransferDirection::LongWay];
+    let tries = if allow_long_way {
+        [TransferDirection::ShortWay, TransferDirection::LongWay]
+    } else {
+        [TransferDirection::ShortWay, TransferDirection::ShortWay]
+    };
     let mut best: Option<Candidate> = None;
     for dir in tries {
         let sol = solve_lambert(r1, r2, tof, mu, dir).ok()?;
@@ -757,7 +813,7 @@ mod tests {
         let tof = 3600.0;
         let zero = DVec3::ZERO;
 
-        let cand = dv_for_transfer(r1, zero, r2, zero, tof, mu).expect("lambert");
+        let cand = dv_for_transfer(r1, zero, r2, zero, tof, mu, true).expect("lambert");
         assert!(!cand.fallback_used, "should not fall back to Hohmann");
         // v1 magnitude should match Curtis published branch (~7.546 km/s)
         assert_relative_eq!(cand.dv_depart, 7.546, max_relative = 0.1);
@@ -774,7 +830,7 @@ mod tests {
         let tof = theta; // circular arc time
         let zero = DVec3::ZERO;
 
-        let short = dv_for_transfer(r1, zero, r2_short, zero, tof, mu).expect("short");
+        let short = dv_for_transfer(r1, zero, r2_short, zero, tof, mu, true).expect("short");
         let long = solve_lambert(r1, r2_short, tof, mu, TransferDirection::LongWay)
             .ok()
             .map(|sol| Candidate {
