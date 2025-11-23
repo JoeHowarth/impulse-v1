@@ -1,7 +1,14 @@
 //! Universal-variable Lambert solver (elliptic, 0-rev) with branch choice.
-//! Implementation follows the classic formulation in Vallado / Battin using
-//! stumpff functions and a scalar root solve for `z`. See poliastro's
-//! `vallado` solver for matching equations. citeturn0search0
+//!
+//! Intuition: Given r1, r2, time of flight, and μ, Lambert’s problem asks
+//! for the conic arc that connects the points in that time. We solve for a
+//! single scalar `z` (via stumpff functions) that sets the geometry so the
+//! time-of-flight equation matches the requested TOF. Once `z` is found,
+//! position–velocity mapping is algebraic. We expose short-way and long-way
+//! branches but keep to zero-revolution, elliptic solutions, and special-case
+//! the Δθ≈π Hohmann geometry to avoid numerical singularities. The solver
+//! returns velocities plus convergence metadata so callers can rank/inspect
+//! solutions.
 
 use bevy::math::DVec3;
 use std::f64::consts::PI;
@@ -69,10 +76,14 @@ pub fn solve_lambert(
         });
     }
 
+    // For very small sin(Δθ), clamp while preserving sign to keep branch info.
     let mut sin_dtheta = dtheta.sin();
     if sin_dtheta.abs() < 1e-8 {
-        // preserve branch sign to differentiate short/long-way
-        let sign = if sin_dtheta.is_sign_negative() { -1.0 } else { 1.0 };
+        let sign = if sin_dtheta.is_sign_negative() {
+            -1.0
+        } else {
+            1.0
+        };
         sin_dtheta = 1e-8 * sign;
     }
     let a_param = sin_dtheta * (r1_norm * r2_norm / (1.0 - cos_dtheta)).sqrt();
@@ -114,14 +125,7 @@ pub fn solve_lambert(
     })
 }
 
-fn f_of_z(
-    z: f64,
-    a_param: f64,
-    r1: f64,
-    r2: f64,
-    mu_sqrt: f64,
-    tof: f64,
-) -> Result<f64, String> {
+fn f_of_z(z: f64, a_param: f64, r1: f64, r2: f64, mu_sqrt: f64, tof: f64) -> Result<f64, String> {
     let (s, c) = stumpff(z);
     let y = y_from_z(z, a_param, r1, r2);
     if y < 0.0 {
@@ -167,7 +171,7 @@ fn solve_for_z(
     let mut f_val = f_of_z(z, a_param, r1, r2, mu_sqrt, tof)?;
     let mut iters = 0usize;
 
-    // Newton phase with damping
+    // Newton phase with damping; fast when derivatives behave.
     for _ in 0..50 {
         iters += 1;
         if f_val.abs() < tol {
@@ -343,7 +347,8 @@ mod tests {
         let r2 = DVec3::new(-14600.0, 2500.0, 7000.0);
         let tof = 3600.0;
 
-        let sol_short = solve_lambert(r1, r2, tof, mu, TransferDirection::ShortWay).expect("lambert");
+        let sol_short =
+            solve_lambert(r1, r2, tof, mu, TransferDirection::ShortWay).expect("lambert");
         let sol_long = solve_lambert(r1, r2, tof, mu, TransferDirection::LongWay).expect("lambert");
         let v1_mag_s = sol_short.v1.length();
         let v2_mag_s = sol_short.v2.length();
