@@ -3,13 +3,14 @@
 //! data types are present so wiring can begin without full algorithms.
 
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::f64::consts::PI;
 
-use super::strategic_graph_def::{state_of_node, Node, RouteId};
-use crate::orbital_mechanics::strategic_graph_def::{NodeId, RouteDef};
+use super::strategic_graph_def::{Node, RouteId, state_of_node};
 use crate::orbital_mechanics::astro_core::solve_lambert;
 use crate::orbital_mechanics::lambert::TransferDirection;
-use crate::orbital_mechanics::solar_system::{state_of_body, SolarSystem};
+use crate::orbital_mechanics::solar_system::{SolarSystem, state_of_body};
+use crate::orbital_mechanics::strategic_graph_def::{NodeId, RouteDef};
 use bevy::math::DVec3;
 use std::collections::HashMap;
 
@@ -23,6 +24,19 @@ struct Candidate {
     iterations: usize,
     branch: TransferDirection,
     fallback_used: bool,
+}
+
+/// Public, serializable sample for a single transfer option.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateSample {
+    pub tof: f64,
+    pub dv_total: f64,
+    pub dv_depart: f64,
+    pub dv_arrive: f64,
+    pub residual: f64,
+    pub iterations: usize,
+    pub branch: TransferDirection,
+    pub fallback_used: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -50,6 +64,19 @@ pub struct RouteTable {
     pub high: ModeTable,
 }
 
+/// Pareto-frontier-based lookup (budget-centric).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrontierTable {
+    pub route_id: RouteId,
+    pub central_body: String,
+    pub zero_rev_only: bool,
+    pub allow_long_way: bool,
+    pub synodic_period: f64,
+    pub departure_offsets: Vec<f64>,
+    /// Each entry is a Pareto frontier (sorted by dv asc, tof strictly decreasing).
+    pub fronts: Vec<Vec<CandidateSample>>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PrecomputeConfig {
     pub departure_samples: usize,
@@ -59,6 +86,7 @@ pub struct PrecomputeConfig {
     pub high_dv_factor: f64,
     pub normal_score_alpha: f64,
     pub allow_long_way: bool,
+    pub max_frontier_points: usize,
 }
 
 impl Default for PrecomputeConfig {
@@ -71,6 +99,7 @@ impl Default for PrecomputeConfig {
             high_dv_factor: 1.4,
             normal_score_alpha: 0.6,
             allow_long_way: true,
+            max_frontier_points: 64,
         }
     }
 }
@@ -118,10 +147,7 @@ pub fn build_route_table_for_nodes(
         return Err("from/to nodes must share a central body for current solver scope".into());
     }
     let central_body = from.central_body.clone();
-    let mu_central = sys
-        .get(&central_body)
-        .ok_or("central body missing")?
-        .mu;
+    let mu_central = sys.get(&central_body).ok_or("central body missing")?.mu;
 
     let dep_samples = config.departure_samples.max(2);
     let tof_samples = config.tof_samples.max(2);
@@ -187,8 +213,11 @@ pub fn build_route_table_for_nodes(
             continue;
         }
 
-        let (c_min, c_normal, c_high) =
-            select_modes(&candidates, config.high_dv_factor, config.normal_score_alpha);
+        let (c_min, c_normal, c_high) = select_modes(
+            &candidates,
+            config.high_dv_factor,
+            config.normal_score_alpha,
+        );
 
         for (table, c) in [
             (&mut minimal, c_min),
@@ -258,6 +287,199 @@ pub fn build_demo_earth_mars(sys: &SolarSystem) -> Result<RouteTable, String> {
     )
 }
 
+/// Build a frontier-style table for two heliocentric bodies.
+pub fn build_frontier_table(
+    route_id: RouteId,
+    sys: &SolarSystem,
+    from_body: &str,
+    to_body: &str,
+    config: PrecomputeConfig,
+) -> Result<FrontierTable, String> {
+    let from = sys.get(&from_body.to_string()).ok_or("from body missing")?;
+    let to = sys.get(&to_body.to_string()).ok_or("to body missing")?;
+
+    let central_body = match (&from.parent, &to.parent) {
+        (Some(f), Some(t)) if f == t => f.clone(),
+        (Some(f), Some(t)) => {
+            return Err(format!(
+                "from/to parents differ ({} vs {}); patched-conic handling not implemented",
+                f, t
+            ));
+        }
+        _ => return Err("from/to must share a central parent body".into()),
+    };
+
+    let from_orbit = from.orbit.as_ref().ok_or("from orbit missing")?;
+    let to_orbit = to.orbit.as_ref().ok_or("to orbit missing")?;
+
+    if (from_orbit.mu - to_orbit.mu).abs() > f64::EPSILON {
+        return Err("from/to bodies have differing central mu; unsupported for now".into());
+    }
+    let mu_central = from_orbit.mu;
+
+    let a_from = from_orbit.a;
+    let a_to = to_orbit.a;
+    let n_from = (mu_central / a_from.powi(3)).sqrt();
+    let n_to = (mu_central / a_to.powi(3)).sqrt();
+    let t_syn = synodic_period(n_from, n_to);
+
+    // Hohmann estimate for TOF grid centering
+    let a_transfer = 0.5 * (a_from + a_to);
+    let tof_hohmann = PI * (a_transfer.powi(3) / mu_central).sqrt();
+
+    let dep_samples = config.departure_samples.max(2);
+    let tof_samples = config.tof_samples.max(2);
+    let departures = sample_departures(0.0, t_syn, dep_samples);
+    let tof_grid = tof_grid(tof_hohmann, config, tof_samples);
+
+    let mut departure_offsets = Vec::new();
+    let mut fronts: Vec<Vec<CandidateSample>> = Vec::new();
+
+    for &t_dep in &departures {
+        let (r1, v1_planet) =
+            state_of_body(sys, &from_body.to_string(), t_dep).ok_or("from state failed")?;
+        let mut candidates = Vec::new();
+
+        for &tof in &tof_grid {
+            let t_arr = t_dep + tof;
+            let (r2, v2_planet) =
+                state_of_body(sys, &to_body.to_string(), t_arr).ok_or("to state failed")?;
+            let lambert = dv_for_transfer(
+                r1,
+                v1_planet,
+                r2,
+                v2_planet,
+                tof,
+                mu_central,
+                config.allow_long_way,
+            );
+
+            if let Some(eval) = lambert {
+                if eval.dv_total.is_finite() && eval.tof.is_finite() {
+                    candidates.push(eval);
+                }
+            } else {
+                // fall back to Hohmann
+                let (dv_h1, dv_h2, dv_h_tot, tof_h) =
+                    hohmann_dv(r1.length(), r2.length(), mu_central);
+                candidates.push(Candidate {
+                    tof: tof_h,
+                    dv_depart: dv_h1,
+                    dv_arrive: dv_h2,
+                    dv_total: dv_h_tot,
+                    residual: 0.0,
+                    iterations: 0,
+                    branch: TransferDirection::ShortWay,
+                    fallback_used: true,
+                });
+            }
+        }
+
+        if candidates.is_empty() {
+            continue;
+        }
+        let frontier = pareto_frontier(&candidates, config.max_frontier_points);
+        departure_offsets.push(t_dep);
+        fronts.push(frontier);
+    }
+
+    Ok(FrontierTable {
+        route_id,
+        central_body,
+        zero_rev_only: true,
+        allow_long_way: config.allow_long_way,
+        synodic_period: t_syn,
+        departure_offsets,
+        fronts,
+    })
+}
+
+/// Build a frontier table using node definitions (current scope: shared central body).
+pub fn build_frontier_table_for_nodes(
+    route_id: RouteId,
+    sys: &SolarSystem,
+    from: &Node,
+    to: &Node,
+    config: PrecomputeConfig,
+) -> Result<FrontierTable, String> {
+    if from.central_body != to.central_body {
+        return Err("from/to nodes must share a central body for current solver scope".into());
+    }
+    let central_body = from.central_body.clone();
+    let mu_central = sys.get(&central_body).ok_or("central body missing")?.mu;
+
+    let dep_samples = config.departure_samples.max(2);
+    let tof_samples = config.tof_samples.max(2);
+
+    let (r_from0, _) = state_of_node(sys, from, 0.0).ok_or("from state failed")?;
+    let (r_to0, _) = state_of_node(sys, to, 0.0).ok_or("to state failed")?;
+    let a_from = r_from0.length();
+    let a_to = r_to0.length();
+    let a_transfer = 0.5 * (a_from + a_to);
+    let tof_hohmann = PI * (a_transfer.powi(3) / mu_central).sqrt();
+    let n_from = (mu_central / a_from.powi(3)).sqrt();
+    let n_to = (mu_central / a_to.powi(3)).sqrt();
+    let t_syn = synodic_period(n_from, n_to);
+
+    let departures = sample_departures(0.0, t_syn, dep_samples);
+    let tof_grid = tof_grid(tof_hohmann, config, tof_samples);
+
+    let mut departure_offsets = Vec::new();
+    let mut fronts: Vec<Vec<CandidateSample>> = Vec::new();
+
+    for &t_dep in &departures {
+        let (r1, v1_planet) = state_of_node(sys, from, t_dep).ok_or("from state failed")?;
+        let mut candidates = Vec::new();
+        for &tof in &tof_grid {
+            let t_arr = t_dep + tof;
+            let (r2, v2_planet) = state_of_node(sys, to, t_arr).ok_or("to state failed")?;
+            let lambert = dv_for_transfer(
+                r1,
+                v1_planet,
+                r2,
+                v2_planet,
+                tof,
+                mu_central,
+                config.allow_long_way,
+            );
+            if let Some(eval) = lambert {
+                if eval.dv_total.is_finite() && eval.tof.is_finite() {
+                    candidates.push(eval);
+                }
+            } else {
+                let (dv_h1, dv_h2, dv_h_tot, tof_h) =
+                    hohmann_dv(r1.length(), r2.length(), mu_central);
+                candidates.push(Candidate {
+                    tof: tof_h,
+                    dv_depart: dv_h1,
+                    dv_arrive: dv_h2,
+                    dv_total: dv_h_tot,
+                    residual: 0.0,
+                    iterations: 0,
+                    branch: TransferDirection::ShortWay,
+                    fallback_used: true,
+                });
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let frontier = pareto_frontier(&candidates, config.max_frontier_points);
+        departure_offsets.push(t_dep);
+        fronts.push(frontier);
+    }
+
+    Ok(FrontierTable {
+        route_id,
+        central_body,
+        zero_rev_only: true,
+        allow_long_way: config.allow_long_way,
+        synodic_period: t_syn,
+        departure_offsets,
+        fronts,
+    })
+}
+
 /// Generic builder for two heliocentric bodies, 0-rev, short/long branches.
 fn build_route_table_between(
     route_id: RouteId,
@@ -275,7 +497,7 @@ fn build_route_table_between(
             return Err(format!(
                 "from/to parents differ ({} vs {}); patched-conic handling not implemented",
                 f, t
-            ))
+            ));
         }
         _ => return Err("from/to must share a central parent body".into()),
     };
@@ -338,9 +560,10 @@ fn build_route_table_between(
             );
 
             let candidate = match lambert {
-                Some(eval) if eval.dv_total <= dv_h_tot * config.high_dv_factor => {
-                    Candidate { fallback_used: false, ..eval }
-                }
+                Some(eval) if eval.dv_total <= dv_h_tot * config.high_dv_factor => Candidate {
+                    fallback_used: false,
+                    ..eval
+                },
                 Some(_) | None => Candidate {
                     tof: tof_h,
                     dv_depart: dv_h1,
@@ -360,8 +583,11 @@ fn build_route_table_between(
         if candidates.is_empty() {
             continue;
         }
-        let (c_min, c_normal, c_high) =
-            select_modes(&candidates, config.high_dv_factor, config.normal_score_alpha);
+        let (c_min, c_normal, c_high) = select_modes(
+            &candidates,
+            config.high_dv_factor,
+            config.normal_score_alpha,
+        );
 
         for (table, c) in [
             (&mut minimal, c_min),
@@ -480,26 +706,83 @@ fn select_modes(
     normal_score_alpha: f64,
 ) -> (Candidate, Candidate, Candidate) {
     let mut sorted = candidates.to_vec();
-    sorted.sort_by(|a, b| a.dv_total.partial_cmp(&b.dv_total).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| {
+        a.dv_total
+            .partial_cmp(&b.dv_total)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let min = sorted[0].clone();
     let dv_min = min.dv_total;
 
     let high = sorted
         .iter()
         .filter(|c| c.dv_total <= dv_min * high_dv_factor)
-        .min_by(|a, b| a.tof.partial_cmp(&b.tof).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| {
+            a.tof
+                .partial_cmp(&b.tof)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .unwrap_or(&min)
         .clone();
 
-    let score = |c: &Candidate| normal_score_alpha * (c.tof / min.tof)
-        + (1.0 - normal_score_alpha) * (c.dv_total / dv_min);
+    let score = |c: &Candidate| {
+        normal_score_alpha * (c.tof / min.tof) + (1.0 - normal_score_alpha) * (c.dv_total / dv_min)
+    };
     let normal = sorted
         .iter()
-        .min_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .min_by(|a, b| {
+            score(a)
+                .partial_cmp(&score(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .unwrap_or(&min)
         .clone();
 
     (min, normal, high)
+}
+
+fn candidate_to_sample(c: &Candidate) -> CandidateSample {
+    CandidateSample {
+        tof: c.tof,
+        dv_total: c.dv_total,
+        dv_depart: c.dv_depart,
+        dv_arrive: c.dv_arrive,
+        residual: c.residual,
+        iterations: c.iterations,
+        branch: c.branch,
+        fallback_used: c.fallback_used,
+    }
+}
+
+/// Build a Pareto frontier (dv ascending, tof strictly decreasing), optionally capped.
+fn pareto_frontier(cands: &[Candidate], max_points: usize) -> Vec<CandidateSample> {
+    let mut v = cands.to_vec();
+    v.sort_by(|a, b| {
+        a.dv_total
+            .partial_cmp(&b.dv_total)
+            .unwrap_or(Ordering::Equal)
+    });
+
+    let mut frontier: Vec<Candidate> = Vec::new();
+    let mut best_tof = f64::INFINITY;
+    for c in v {
+        if c.tof < best_tof * 0.999_999 {
+            best_tof = c.tof;
+            frontier.push(c);
+        }
+    }
+
+    if max_points > 0 && frontier.len() > max_points {
+        let step = (frontier.len() - 1) as f64 / (max_points - 1).max(1) as f64;
+        let mut down = Vec::with_capacity(max_points);
+        for i in 0..max_points {
+            let idx = (i as f64 * step).round() as usize;
+            down.push(frontier[idx.min(frontier.len() - 1)].clone());
+        }
+        frontier = down;
+    }
+
+    frontier.iter().map(candidate_to_sample).collect()
 }
 
 #[cfg(test)]
@@ -509,7 +792,7 @@ mod tests {
     use crate::orbital_mechanics::lambert::TransferDirection;
     use crate::orbital_mechanics::solar_system::Body;
     use crate::orbital_mechanics::strategic_graph_def::{
-        state_of_node, CircularOrbitParams, DeepSpaceHubParams, Node, NodeKind, NodeParams,
+        CircularOrbitParams, DeepSpaceHubParams, Node, NodeKind, NodeParams, state_of_node,
     };
     use approx::assert_relative_eq;
     use std::fs;
@@ -670,6 +953,107 @@ mod tests {
         assert_eq!(high.tof, 6.0);
         // Normal should lean toward balanced score; here likely picks dv=11/tof14 over high
         assert!(normal.dv_total <= 13.0);
+    }
+
+    #[test]
+    fn select_modes_collapses_when_only_one_candidate() {
+        let c = Candidate {
+            tof: 100.0,
+            dv_total: 5.0,
+            dv_depart: 2.0,
+            dv_arrive: 3.0,
+            residual: 0.0,
+            iterations: 0,
+            branch: TransferDirection::ShortWay,
+            fallback_used: true,
+        };
+        let (min, normal, high) = select_modes(&[c.clone()], 1.4, 0.6);
+        assert_eq!(min.dv_total, normal.dv_total);
+        assert_eq!(min.dv_total, high.dv_total);
+        assert!(min.fallback_used && normal.fallback_used && high.fallback_used);
+    }
+
+    #[test]
+    fn select_modes_separates_when_high_factor_allows_faster_branch() {
+        // Two candidates: minimal-energy (slower) and faster-but-higher-dv within high_dv_factor.
+        let slow = Candidate {
+            tof: 300.0,
+            dv_total: 5.0,
+            dv_depart: 2.5,
+            dv_arrive: 2.5,
+            residual: 0.0,
+            iterations: 10,
+            branch: TransferDirection::ShortWay,
+            fallback_used: false,
+        };
+        let fast = Candidate {
+            tof: 150.0,
+            dv_total: 6.5, // 1.3x the minimal dv
+            dv_depart: 3.5,
+            dv_arrive: 3.0,
+            residual: 0.0,
+            iterations: 12,
+            branch: TransferDirection::LongWay,
+            fallback_used: false,
+        };
+        let (min, normal, high) = select_modes(&[slow.clone(), fast.clone()], 1.4, 0.6);
+        // Minimal is dv-min.
+        assert_eq!(min.dv_total, slow.dv_total);
+
+        let dv_min = slow.dv_total;
+        let expected_high = [slow.clone(), fast.clone()]
+            .into_iter()
+            .filter(|c| c.dv_total <= dv_min * 1.4)
+            .min_by(|a, b| a.tof.partial_cmp(&b.tof).unwrap())
+            .unwrap();
+        assert_eq!(high.tof, expected_high.tof);
+
+        let score = |c: &Candidate| 0.6 * (c.tof / min.tof) + 0.4 * (c.dv_total / dv_min);
+        let expected_normal = [slow.clone(), fast.clone()]
+            .into_iter()
+            .min_by(|a, b| score(a).partial_cmp(&score(b)).unwrap())
+            .unwrap();
+        assert_eq!(normal.dv_total, expected_normal.dv_total);
+    }
+
+    #[test]
+    fn pareto_frontier_is_monotone_and_capped() {
+        let cands = vec![
+            Candidate {
+                tof: 100.0,
+                dv_total: 6.0,
+                dv_depart: 3.0,
+                dv_arrive: 3.0,
+                residual: 0.0,
+                iterations: 1,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+            Candidate {
+                tof: 80.0,
+                dv_total: 8.0,
+                dv_depart: 4.0,
+                dv_arrive: 4.0,
+                residual: 0.0,
+                iterations: 1,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+            Candidate {
+                tof: 90.0,
+                dv_total: 7.0,
+                dv_depart: 3.5,
+                dv_arrive: 3.5,
+                residual: 0.0,
+                iterations: 1,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+        ];
+        let frontier = pareto_frontier(&cands, 2);
+        assert_eq!(frontier.len(), 2);
+        assert!(frontier[0].dv_total < frontier[1].dv_total);
+        assert!(frontier[0].tof > frontier[1].tof);
     }
 
     #[test]
@@ -845,7 +1229,10 @@ mod tests {
             })
             .expect("long");
 
-        assert!(short.dv_total < long.dv_total, "short way should be cheaper");
+        assert!(
+            short.dv_total < long.dv_total,
+            "short way should be cheaper"
+        );
         assert!(!short.fallback_used && !long.fallback_used);
     }
 
@@ -857,5 +1244,239 @@ mod tests {
         assert_eq!(samples.len(), 4);
         assert_relative_eq!(samples[0], 0.0);
         assert_relative_eq!(samples[3], 75.0);
+    }
+
+    #[test]
+    fn frontier_earth_mars_includes_lambert_solutions() {
+        let data = fs::read_to_string("assets/bodies.json").expect("assets present");
+        let bodies: Vec<Body> = serde_json::from_str(&data).unwrap();
+        let sys = SolarSystem::new(bodies).unwrap();
+
+        let mut cfg = PrecomputeConfig::default();
+        cfg.departure_samples = 48;
+        cfg.tof_samples = 48;
+        cfg.tof_lower_factor = 0.7;
+        cfg.tof_upper_factor = 1.6;
+        cfg.max_frontier_points = 64;
+
+        let frontier =
+            build_frontier_table("earth_mars_frontier".into(), &sys, "Earth", "Mars", cfg)
+                .expect("build frontier");
+
+        let total_samples: usize = frontier.fronts.iter().map(|f| f.len()).sum();
+        let non_fallback: usize = frontier
+            .fronts
+            .iter()
+            .flat_map(|f| f.iter())
+            .filter(|s| !s.fallback_used)
+            .count();
+
+        assert!(total_samples > 0, "frontier has no samples");
+        assert!(
+            non_fallback > 0,
+            "all samples were fallback; Lambert should succeed for Earth->Mars defaults"
+        );
+    }
+
+    #[test]
+    fn frontier_contains_faster_high_dv_than_hohmann() {
+        let data = fs::read_to_string("assets/bodies.json").expect("assets present");
+        let bodies: Vec<Body> = serde_json::from_str(&data).unwrap();
+        let sys = SolarSystem::new(bodies).unwrap();
+
+        let mut cfg = PrecomputeConfig::default();
+        cfg.departure_samples = 64;
+        cfg.tof_samples = 96;
+        cfg.tof_lower_factor = 0.6;
+        cfg.tof_upper_factor = 1.6;
+        cfg.max_frontier_points = 128;
+
+        let frontier = build_frontier_table("earth_mars_fast".into(), &sys, "Earth", "Mars", cfg)
+            .expect("build frontier");
+
+        let earth_orbit = sys
+            .get(&"Earth".to_string())
+            .unwrap()
+            .orbit
+            .as_ref()
+            .unwrap();
+        let mars_orbit = sys
+            .get(&"Mars".to_string())
+            .unwrap()
+            .orbit
+            .as_ref()
+            .unwrap();
+
+        // Hohmann reference for comparison
+        let (_dv_h1, _dv_h2, dv_h_tot, tof_h) =
+            hohmann_dv(earth_orbit.a, mars_orbit.a, earth_orbit.mu);
+
+        // Pick the departure whose min dv is closest to Hohmann dv.
+        let mut best_idx = 0usize;
+        let mut best_diff = f64::INFINITY;
+        for (i, f) in frontier.fronts.iter().enumerate() {
+            if let Some(min_dv) = f.iter().map(|c| c.dv_total).min_by(|a, b| {
+                a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+            }) {
+                let d = (min_dv - dv_h_tot).abs();
+                if d < best_diff {
+                    best_diff = d;
+                    best_idx = i;
+                }
+            }
+        }
+
+        let f = &frontier.fronts[best_idx];
+        assert!(!f.is_empty(), "frontier empty at best_idx");
+        let min_dv = f.iter().map(|c| c.dv_total).fold(f64::INFINITY, f64::min);
+        let fast = f
+            .iter()
+            .find(|c| c.dv_total > min_dv * 1.05 && c.tof < tof_h * 0.9 && !c.fallback_used);
+        dbg!(best_idx, f.len(), min_dv, dv_h_tot, tof_h, fast.map(|c| (c.dv_total, c.tof)));
+        assert!(
+            fast.is_some(),
+            "did not find a faster-than-Hohmann Lambert sample with higher dv near Hohmann phase"
+        );
+    }
+
+    #[test]
+    fn idealized_unit_orbits_have_fast_branch() {
+        // Two circular, coplanar unit orbits around a unit-mu central body.
+        let mu_c = 1.0;
+        let center = Body {
+            name: "C".into(),
+            mu: mu_c,
+            radius: 0.0,
+            parent: None,
+            orbit: None,
+        };
+        let inner = Body {
+            name: "Inner".into(),
+            mu: 0.0,
+            radius: 0.0,
+            parent: Some("C".into()),
+            orbit: Some(KeplerianOrbit {
+                a: 1.0,
+                e: 0.0,
+                i: 0.0,
+                omega: 0.0,
+                arg_peri: 0.0,
+                m0: 0.0,
+                epoch: 0.0,
+                mu: mu_c,
+            }),
+        };
+        let outer = Body {
+            name: "Outer".into(),
+            mu: 0.0,
+            radius: 0.0,
+            parent: Some("C".into()),
+            orbit: Some(KeplerianOrbit {
+                a: 1.5,
+                e: 0.0,
+                i: 0.0,
+                omega: 0.0,
+                arg_peri: 0.0,
+                m0: 0.0,
+                epoch: 0.0,
+                mu: mu_c,
+            }),
+        };
+        let sys = SolarSystem::new(vec![center, inner, outer]).unwrap();
+
+        let mut cfg = PrecomputeConfig::default();
+        cfg.departure_samples = 32;
+        cfg.tof_samples = 256;
+        cfg.tof_lower_factor = 0.5;
+        cfg.tof_upper_factor = 1.5;
+        cfg.max_frontier_points = 128;
+
+        let frontier =
+            build_frontier_table("ideal_fast".into(), &sys, "Inner", "Outer", cfg).unwrap();
+
+        // Compute ideal Hohmann TOF for these radii.
+        let (_dv1, _dv2, _dv_tot, tof_h) = hohmann_dv(1.0, 1.5, mu_c);
+
+        // Choose the departure whose min dv is closest to Hohmann dv.
+        let mut best_idx = 0usize;
+        let mut best_diff = f64::INFINITY;
+        for (i, f) in frontier.fronts.iter().enumerate() {
+            if let Some(min_dv) = f
+                .iter()
+                .map(|c| c.dv_total)
+                .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                let d = (min_dv - _dv_tot).abs();
+                if d < best_diff {
+                    best_diff = d;
+                    best_idx = i;
+                }
+            }
+        }
+
+        let f = &frontier.fronts[best_idx];
+        assert!(!f.is_empty(), "frontier empty at best_idx");
+        let min_dv = f.iter().map(|c| c.dv_total).fold(f64::INFINITY, f64::min);
+        let fast = f
+            .iter()
+            .find(|c| c.tof < tof_h * 0.8 && c.dv_total > min_dv * 1.05);
+        assert!(
+            fast.is_some(),
+            "expected a faster-than-Hohmann branch with higher dv on ideal circular orbits"
+        );
+        let fast = fast.unwrap();
+        dbg!(best_idx, f.len(), min_dv, tof_h, (fast.dv_total, fast.tof));
+    }
+
+    #[test]
+    fn demo_like_frontier_at_t0_and_t10_has_lambert() {
+        let data = fs::read_to_string("assets/bodies.json").expect("assets present");
+        let bodies: Vec<Body> = serde_json::from_str(&data).unwrap();
+        let sys = SolarSystem::new(bodies).unwrap();
+
+        let mut cfg = PrecomputeConfig::default();
+        cfg.departure_samples = 96;
+        cfg.tof_samples = 96;
+        cfg.tof_lower_factor = 0.5;
+        cfg.tof_upper_factor = 2.0;
+        cfg.max_frontier_points = 64;
+
+        let frontier = build_frontier_table("demo_front".into(), &sys, "Earth", "Mars", cfg)
+            .expect("frontier");
+
+        let check_time = |t_now: f64| {
+            let res = crate::orbital_mechanics::strategic_routes::query_frontier_budget(
+                &frontier,
+                0.0,
+                t_now,
+                9_000.0,
+                0.5,
+            )
+            .expect("budget query");
+
+            let (non_fallback, fallback) = frontier
+                .fronts
+                .iter()
+                .flat_map(|f| f.iter())
+                .fold((0usize, 0usize), |(nf, fb), c| {
+                    if c.fallback_used {
+                        (nf, fb + 1)
+                    } else {
+                        (nf + 1, fb)
+                    }
+                });
+            dbg!(
+                t_now,
+                res.min_dv.dv_total,
+                res.balanced.dv_total,
+                res.fastest_within_budget.is_some(),
+                non_fallback,
+                fallback
+            );
+            assert!(non_fallback > 0, "no Lambert samples at all");
+        };
+
+        check_time(0.0);
+        check_time(10.0 * 86_400.0);
     }
 }

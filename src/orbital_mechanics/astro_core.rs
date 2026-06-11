@@ -6,7 +6,7 @@ use std::f64::consts::PI;
 use bevy::math::{DMat3, DVec3};
 use serde::{Deserialize, Serialize};
 
-pub use crate::orbital_mechanics::lambert::{LambertResult, TransferDirection, solve_lambert};
+    pub use crate::orbital_mechanics::lambert::{solve_lambert, LambertResult, TransferDirection};
 
 /// Gravitational constant (m^3 kg^-1 s^-2)
 pub const G: f64 = 6.67430e-11;

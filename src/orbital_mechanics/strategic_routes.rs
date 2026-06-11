@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::route_precompute::RouteTable;
+use super::route_precompute::{CandidateSample, FrontierTable, RouteTable};
 use super::strategic_graph_def::RouteId;
 use crate::orbital_mechanics::lambert::TransferDirection;
 
@@ -26,6 +26,13 @@ pub struct RouteSample {
     pub iterations: f64,
     pub branch: TransferDirection,
     pub fallback_used: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BudgetQueryResult {
+    pub min_dv: CandidateSample,
+    pub fastest_within_budget: Option<CandidateSample>,
+    pub balanced: CandidateSample,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +73,17 @@ pub struct RouteDB {
 }
 
 impl RouteDB {
+    pub fn from_tables(tables: Vec<RouteTable>, t0: f64) -> Result<Self, String> {
+        let mut routes = HashMap::new();
+        for table in tables {
+            if routes.contains_key(&table.route_id) {
+                return Err(format!("duplicate route table id {}", table.route_id));
+            }
+            routes.insert(table.route_id.clone(), table);
+        }
+        Ok(Self { routes, t0 })
+    }
+
     pub fn query_route(
         &self,
         route_id: &RouteId,
@@ -77,8 +95,85 @@ impl RouteDB {
     }
 }
 
+/// Query a Pareto-frontier table by delta-v budget.
+pub fn query_frontier_budget(
+    table: &FrontierTable,
+    t0: f64,
+    t_now: f64,
+    dv_budget: f64,
+    alpha_balanced: f64,
+) -> Option<BudgetQueryResult> {
+    if table.departure_offsets.is_empty() || table.fronts.is_empty() {
+        return None;
+    }
+    let phase = wrap_phase(t_now - t0, table.synodic_period);
+    if let Some((i0, i1, _u)) = bracket(&table.departure_offsets, phase, table.synodic_period) {
+        let r0 = budget_from_front(&table.fronts[i0], dv_budget, alpha_balanced);
+        let r1 = budget_from_front(&table.fronts[i1], dv_budget, alpha_balanced);
+        return pick_better_budget(r0, r1);
+    }
+    // fallback to nearest
+    let (idx, _) = nearest_departure(&table.departure_offsets, phase, table.synodic_period)?;
+    budget_from_front(table.fronts.get(idx)?, dv_budget, alpha_balanced)
+}
+
+fn budget_from_front(
+    frontier: &[CandidateSample],
+    dv_budget: f64,
+    alpha_balanced: f64,
+) -> Option<BudgetQueryResult> {
+    if frontier.is_empty() {
+        return None;
+    }
+    let min_dv = frontier.first().cloned().unwrap();
+    let fastest_within_budget = frontier
+        .iter()
+        .rev()
+        .find(|c| c.dv_total <= dv_budget)
+        .cloned();
+    let min_tof = frontier.iter().map(|c| c.tof).fold(f64::INFINITY, f64::min);
+    let score = |c: &CandidateSample| {
+        alpha_balanced * (c.tof / min_tof) + (1.0 - alpha_balanced) * (c.dv_total / min_dv.dv_total)
+    };
+    let balanced = frontier
+        .iter()
+        .min_by(|a, b| score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal))
+        .cloned()
+        .unwrap_or(min_dv.clone());
+    Some(BudgetQueryResult {
+        min_dv,
+        fastest_within_budget,
+        balanced,
+    })
+}
+
+fn pick_better_budget(a: Option<BudgetQueryResult>, b: Option<BudgetQueryResult>) -> Option<BudgetQueryResult> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            match (x.fastest_within_budget.as_ref(), y.fastest_within_budget.as_ref()) {
+                (Some(fx), Some(fy)) => {
+                    if fx.tof <= fy.tof { Some(x) } else { Some(y) }
+                }
+                (Some(_), None) => Some(x),
+                (None, Some(_)) => Some(y),
+                (None, None) => {
+                    if x.min_dv.dv_total <= y.min_dv.dv_total { Some(x) } else { Some(y) }
+                }
+            }
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 /// Query a raw RouteTable without needing a RouteDB.
-pub fn sample_table(table: &RouteTable, mode: RouteMode, t0: f64, t_now: f64) -> Option<RouteSample> {
+pub fn sample_table(
+    table: &RouteTable,
+    mode: RouteMode,
+    t0: f64,
+    t_now: f64,
+) -> Option<RouteSample> {
     let mtable = match mode {
         RouteMode::Minimal => &table.minimal,
         RouteMode::Normal => &table.normal,
@@ -98,7 +193,11 @@ pub fn sample_table(table: &RouteTable, mode: RouteMode, t0: f64, t_now: f64) ->
     let iterations = mtable.iterations[i0] as f64
         + u * (mtable.iterations[i1] as f64 - mtable.iterations[i0] as f64);
     // Branch: pick nearer endpoint to avoid interpolating enums.
-    let branch = if u < 0.5 { mtable.branch[i0] } else { mtable.branch[i1] };
+    let branch = if u < 0.5 {
+        mtable.branch[i0]
+    } else {
+        mtable.branch[i1]
+    };
     let fallback_used = if u < 0.5 {
         mtable.fallback_used[i0]
     } else {
@@ -152,6 +251,25 @@ fn bracket(samples: &[f64], phase: f64, period: f64) -> Option<(usize, usize, f6
         return Some((samples.len() - 1, 0, u));
     }
     None
+}
+
+fn nearest_departure(samples: &[f64], phase: f64, period: f64) -> Option<(usize, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut best_idx = 0;
+    let mut best_dist = f64::INFINITY;
+    for (i, &s) in samples.iter().enumerate() {
+        let mut d = (phase - s).abs();
+        // consider wrap
+        d = d.min((phase - (s + period)).abs());
+        d = d.min((phase - (s - period)).abs());
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    Some((best_idx, best_dist))
 }
 
 /// Validate that legs are contiguous (to matches next from) and non-empty.
@@ -208,7 +326,12 @@ pub fn best_sample_under_budget(
             dv_total: dv,
             dv_depart: mtable.dv_depart[i],
             dv_arrive: mtable.dv_arrive[i],
-            window_efficiency: mtable.dv_total.iter().cloned().fold(f64::INFINITY, f64::min) / dv,
+            window_efficiency: mtable
+                .dv_total
+                .iter()
+                .cloned()
+                .fold(f64::INFINITY, f64::min)
+                / dv,
             residual: mtable.residual[i],
             iterations: mtable.iterations[i] as f64,
             branch: mtable.branch[i],
@@ -255,7 +378,10 @@ pub fn compose_legs_with_limits(
         had_fallback |= sample.fallback_used;
         if unhealthy_reason.is_none() {
             if sample.residual > residual_limit {
-                unhealthy_reason = Some(format!("residual {} exceeds limit {}", sample.residual, residual_limit));
+                unhealthy_reason = Some(format!(
+                    "residual {} exceeds limit {}",
+                    sample.residual, residual_limit
+                ));
             } else if sample.fallback_used && !allow_fallback {
                 unhealthy_reason = Some("fallback solution used".into());
             }
@@ -281,6 +407,22 @@ pub fn compose_legs_with_limits(
 mod tests {
     use super::*;
     use crate::orbital_mechanics::lambert::TransferDirection;
+
+    #[test]
+    fn from_tables_rejects_duplicate_ids() {
+        let t = RouteTable {
+            route_id: "r".into(),
+            central_body: "C".into(),
+            zero_rev_only: true,
+            allow_long_way: true,
+            synodic_period: 10.0,
+            minimal: super::super::route_precompute::ModeTable::default(),
+            normal: Default::default(),
+            high: Default::default(),
+        };
+        let dup = RouteDB::from_tables(vec![t.clone(), t], 0.0);
+        assert!(dup.is_err());
+    }
 
     #[test]
     fn interpolation_wraps_and_picks_branch() {
@@ -327,7 +469,11 @@ mod tests {
         assert!(ub > 0.5);
     }
 
-    fn simple_mode_table(tof: f64, dv: f64, fallback: bool) -> super::super::route_precompute::ModeTable {
+    fn simple_mode_table(
+        tof: f64,
+        dv: f64,
+        fallback: bool,
+    ) -> super::super::route_precompute::ModeTable {
         super::super::route_precompute::ModeTable {
             departure_offsets: vec![0.0, 10.0],
             tof: vec![tof, tof],
@@ -376,8 +522,8 @@ mod tests {
             zero_rev_only: true,
             allow_long_way: true,
         };
-        let composed = compose_legs_with_limits(&multi, RouteMode::Minimal, 0.0, 1e-5, true)
-            .expect("compose");
+        let composed =
+            compose_legs_with_limits(&multi, RouteMode::Minimal, 0.0, 1e-5, true).expect("compose");
         assert!((composed.total_tof - 30.0).abs() < 1e-6);
         assert!((composed.total_dv - 3.0).abs() < 1e-6);
         assert!(composed.had_fallback);
@@ -452,5 +598,97 @@ mod tests {
         let s = best_sample_under_budget(&table, RouteMode::Minimal, 4.5).expect("sample");
         assert!((s.dv_total - 4.0).abs() < 1e-6);
         assert!((s.tof - 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frontier_budget_query_picks_fastest_under_budget() {
+        let frontier = vec![
+            CandidateSample {
+                tof: 300.0,
+                dv_total: 5.0,
+                dv_depart: 2.5,
+                dv_arrive: 2.5,
+                residual: 0.0,
+                iterations: 1,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+            CandidateSample {
+                tof: 150.0,
+                dv_total: 8.0,
+                dv_depart: 4.0,
+                dv_arrive: 4.0,
+                residual: 0.0,
+                iterations: 1,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+        ];
+        let table = super::super::route_precompute::FrontierTable {
+            route_id: "f".into(),
+            central_body: "C".into(),
+            zero_rev_only: true,
+            allow_long_way: true,
+            synodic_period: 100.0,
+            departure_offsets: vec![0.0],
+            fronts: vec![frontier],
+        };
+        let res = query_frontier_budget(&table, 0.0, 10.0, 7.0, 0.5).unwrap();
+        assert_eq!(res.min_dv.dv_total, 5.0);
+        assert!(res.fastest_within_budget.is_some());
+        assert_eq!(res.fastest_within_budget.unwrap().dv_total, 5.0);
+
+        let res2 = query_frontier_budget(&table, 0.0, 10.0, 8.5, 0.5).unwrap();
+        assert_eq!(res2.fastest_within_budget.unwrap().dv_total, 8.0);
+    }
+
+    #[test]
+    fn budget_query_chooses_nonfallback_across_bracket() {
+        // frontier 0: only fallback
+        let f0 = vec![CandidateSample {
+            tof: 200.0,
+            dv_total: 6.0,
+            dv_depart: 3.0,
+            dv_arrive: 3.0,
+            residual: 0.0,
+            iterations: 0,
+            branch: TransferDirection::ShortWay,
+            fallback_used: true,
+        }];
+        // frontier 1: has a valid Lambert faster under budget
+        let f1 = vec![
+            CandidateSample {
+                tof: 210.0,
+                dv_total: 6.0,
+                dv_depart: 3.0,
+                dv_arrive: 3.0,
+                residual: 0.0,
+                iterations: 5,
+                branch: TransferDirection::ShortWay,
+                fallback_used: true,
+            },
+            CandidateSample {
+                tof: 150.0,
+                dv_total: 7.0,
+                dv_depart: 3.5,
+                dv_arrive: 3.5,
+                residual: 1e-6,
+                iterations: 10,
+                branch: TransferDirection::ShortWay,
+                fallback_used: false,
+            },
+        ];
+        let table = super::super::route_precompute::FrontierTable {
+            route_id: "f".into(),
+            central_body: "C".into(),
+            zero_rev_only: true,
+            allow_long_way: true,
+            synodic_period: 100.0,
+            departure_offsets: vec![0.0, 10.0],
+            fronts: vec![f0, f1],
+        };
+        let res = query_frontier_budget(&table, 0.0, 9.0, 10.0, 0.5).unwrap();
+        assert!(res.fastest_within_budget.is_some());
+        assert!(!res.fastest_within_budget.as_ref().unwrap().fallback_used);
     }
 }

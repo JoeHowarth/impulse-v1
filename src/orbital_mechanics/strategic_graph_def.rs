@@ -4,7 +4,7 @@ use bevy::math::DVec3;
 use serde::{Deserialize, Serialize};
 
 use crate::orbital_mechanics::astro_core::{KeplerianOrbit, state_at};
-use crate::orbital_mechanics::solar_system::{state_of_body, BodyId, SolarSystem};
+use crate::orbital_mechanics::solar_system::{BodyId, SolarSystem, state_of_body};
 
 pub type NodeId = String;
 pub type RouteId = String;
@@ -119,7 +119,10 @@ pub fn validate_nodes(sys: &SolarSystem, nodes: &[Node]) -> Result<(), String> {
             return Err(format!("duplicate node id {}", n.id));
         }
         if sys.get(&n.central_body).is_none() {
-            return Err(format!("node {} central body {} missing", n.id, n.central_body));
+            return Err(format!(
+                "node {} central body {} missing",
+                n.id, n.central_body
+            ));
         }
         match (&n.kind, &n.params) {
             (NodeKind::CircularOrbit, NodeParams::CircularOrbit(p)) => {
